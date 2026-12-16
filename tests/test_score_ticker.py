@@ -40,6 +40,18 @@ PISTONS = {"league": "nba", "id": "8", "abbr": "DET", "name": "Detroit Pistons"}
 MAN_CITY = {"league": "epl", "id": "382", "abbr": "MNC", "name": "Manchester City"}
 STEELERS = {"league": "nfl", "id": "23", "abbr": "PIT", "name": "Pittsburgh Steelers"}
 
+def _probe_tk():
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.destroy()
+        return True
+    except Exception:
+        return False
+
+
+_tk_root_ok = _probe_tk()
+
 NBA_FEED = st.Feed("nba", "basketball", "nba")
 EFL_FEED = st.Feed("epl", "soccer", "eng.league_cup")
 
@@ -370,6 +382,67 @@ class ConsoleTests(unittest.TestCase):
     def test_once_unknown_league(self):
         with mock.patch("builtins.print"):
             self.assertEqual(st.print_once(st.ConfigStore(os.devnull + "x"), "xfl", FakeESPN([])), 2)
+
+
+class LogAndLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = os.path.join(self.tmp.name, "config.json")
+        self.old_log = st.LOG_PATH
+        st.init_log(self.cfg)
+
+    def tearDown(self):
+        child = st.LAST_DETACHED
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
+        st.LAST_DETACHED = None
+        st.LOG_PATH = self.old_log
+        self.tmp.cleanup()
+
+    def read_log(self):
+        with open(st.LOG_PATH, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_log_lives_next_to_config(self):
+        self.assertEqual(os.path.dirname(st.LOG_PATH), self.tmp.name)
+        with mock.patch("sys.stderr"):
+            st.log("hello")
+        self.assertIn("hello", self.read_log())
+
+    def test_crash_is_logged_and_shown(self):
+        try:
+            raise ValueError("boom")
+        except ValueError as e:
+            with mock.patch.object(st, "show_error") as shown, mock.patch("sys.stderr"):
+                st.report_crash("startup", e)
+        text = self.read_log()
+        self.assertIn("CRASH in startup", text)
+        self.assertIn("ValueError: boom", text)
+        self.assertIn('raise ValueError("boom")', text)  # full traceback, not just the message
+        title, body = shown.call_args[0]
+        self.assertIn("boom", body)
+        self.assertIn(st.LOG_PATH, body)
+
+    def test_detach_reports_a_process_that_dies_at_once(self):
+        with mock.patch("builtins.print") as out:
+            code = st.launch_detached(["--config", self.cfg, "--no-such-flag"], wait=10)
+        self.assertEqual(code, 1)
+        self.assertIn("closed right after starting", str(out.call_args_list[0]))
+
+    @unittest.skipIf(_tk_root_ok is False, "no display / tkinter")
+    def test_detach_starts_the_real_app_and_its_window_shows(self):
+        with open(self.cfg, "w") as fh:
+            json.dump({"teams": [CAVS]}, fh)
+        with mock.patch("builtins.print") as out:
+            code = st.launch_detached(["--config", self.cfg], wait=6)
+        printed = " ".join(str(c) for c in out.call_args_list)
+        self.assertEqual(code, 0, printed)
+        self.assertIsNone(st.LAST_DETACHED.poll())       # still running in the background
+        self.assertIn("is running", printed)
+        text = self.read_log()
+        self.assertIn("starting: Score Ticker", text)
+        self.assertIn("visible=True", text)
 
 
 def _tk_root():

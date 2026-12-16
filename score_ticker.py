@@ -25,9 +25,11 @@ import argparse
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -525,6 +527,116 @@ class ConfigStore:
 
 
 # --------------------------------------------------------------------------
+# Log file and crash reporting
+#
+# On Windows the ticker runs under pythonw.exe, which has no console, so an
+# error would otherwise vanish without a trace. Everything important goes to
+# a log file next to the config, and a crash also pops up a message box.
+# --------------------------------------------------------------------------
+LOG_PATH = ""
+LAST_DETACHED: Optional[subprocess.Popen] = None  # the background process launch_detached started
+
+
+def init_log(config_path: str) -> str:
+    global LOG_PATH
+    LOG_PATH = os.path.join(os.path.dirname(config_path) or ".", "score_ticker.log")
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH) or ".", exist_ok=True)
+        # keep the log small: start fresh once it passes ~200 KB
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 200_000:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+    except OSError:
+        pass
+    return LOG_PATH
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n"
+    if LOG_PATH:
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+    if sys.stderr is not None:  # None under pythonw.exe
+        try:
+            sys.stderr.write(line)
+        except Exception:
+            pass
+
+
+def show_error(title: str, text: str) -> None:
+    """A message box that works even when tkinter itself is what failed."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, text, title, 0x10 | 0x40000)  # MB_ICONERROR | MB_TOPMOST
+            return
+        except Exception:
+            pass
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showerror(title, text, parent=r)
+        r.destroy()
+    except Exception:
+        pass
+
+
+def report_crash(where: str, exc: BaseException) -> None:
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log(f"CRASH in {where}:\n{detail}")
+    show_error(f"{APP_NAME} - error",
+               f"{APP_NAME} hit an error and has to close.\n\n{exc.__class__.__name__}: {exc}\n\n"
+               f"Details were saved to:\n{LOG_PATH or '(no log file)'}")
+
+
+def environment_summary() -> str:
+    return (f"{APP_NAME} {__version__} | Python {sys.version.split()[0]} ({sys.executable}) | "
+            f"{sys.platform} | config dir {os.path.dirname(LOG_PATH)}")
+
+
+def launch_detached(argv: List[str], wait: float = 4.0) -> int:
+    """Start the ticker in its own windowless process (pythonw.exe on Windows) so
+    closing the console doesn't close the ticker. If that process dies within
+    the first few seconds, print why, so the launcher window can show it."""
+    exe = sys.executable
+    flags = 0
+    if os.name == "nt":
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(pyw):
+            exe = pyw
+        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
+    cmd = [exe, os.path.abspath(__file__)] + [a for a in argv if a != "--detach"]
+    start = os.path.getsize(LOG_PATH) if LOG_PATH and os.path.exists(LOG_PATH) else 0
+    global LAST_DETACHED
+    proc = LAST_DETACHED = subprocess.Popen(cmd, creationflags=flags, close_fds=True, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    new_log = ""
+    if LOG_PATH and os.path.exists(LOG_PATH):
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(start)
+            new_log = fh.read()
+    if proc.poll() is not None:
+        print(f"{APP_NAME} closed right after starting (exit code {proc.returncode}).")
+        print(new_log.strip() or "It didn't write any details. Try: python score_ticker.py")
+        print(f"\nLog file: {LOG_PATH}")
+        return 1
+    print(f"{APP_NAME} is running. Look for the bar at the bottom of your screen.")
+    if "window shown" in new_log:
+        print(new_log.strip().splitlines()[-1].split("  ", 1)[-1])
+    print(f"Log file: {LOG_PATH}")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------
 BG = "#0d1117"
@@ -595,12 +707,28 @@ def run_gui(store: ConfigStore, open_picker: bool = False,
             fetcher: Callable[[str], dict] = fetch_json) -> None:
     _windows_setup()
     import tkinter as tk
+    log(f"starting: {environment_summary()}")
+    log(f"Tk {tk.TkVersion}")
     root = tk.Tk()
-    root.withdraw()
+
+    def on_callback_error(exc_type, exc, tb):  # an error inside a click/timer handler
+        exc.__traceback__ = tb
+        report_crash("a window event", exc)
+        root.after_idle(root.destroy)  # report once, then close instead of limping on
+    root.report_callback_exception = on_callback_error
+
     app = TickerApp(root, store, fetcher)
     if open_picker or not store.data.get("teams"):
         root.after(200, app.open_picker)
+
+    def confirm_visible():
+        root.update_idletasks()
+        log(f"window shown at x={root.winfo_x()} y={root.winfo_y()} "
+            f"size={root.winfo_width()}x{root.winfo_height()} visible={bool(root.winfo_viewable())} "
+            f"screen={root.winfo_screenwidth()}x{root.winfo_screenheight()} work_area={_work_area(root)}")
+    root.after(1500, confirm_visible)
     root.mainloop()
+    log("closed")
 
 
 class TickerApp:
@@ -638,6 +766,8 @@ class TickerApp:
         self.font_small = tkfont.Font(root=root, family=family, size=max(7, size - 3), weight="bold")
 
         root.title(APP_NAME)
+        # Borderless bar. Set before the window is first shown: on Windows,
+        # toggling it on a window that is already mapped can leave it hidden.
         root.overrideredirect(True)
         root.configure(bg=BG)
         try:
@@ -744,6 +874,7 @@ class TickerApp:
             try:
                 snap = engine.poll()
             except Exception as e:  # never let the worker die
+                log(f"poll failed: {e.__class__.__name__}: {e}")
                 snap = Snapshot(self.snapshot.games if self.snapshot else [], [], time.time(),
                                 error=f"{e.__class__.__name__}: {e}")
             if engine is self.engine:
@@ -1224,22 +1355,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--once", action="store_true", help="print today's games to the console and exit")
     p.add_argument("--league", help=f"with --once: show every game in a league ({', '.join(LEAGUES)})")
     p.add_argument("--config", help="path to the config file (default: per-user app data folder)")
+    p.add_argument("--detach", action="store_true",
+                   help="start the ticker in the background and report whether it came up (used by run_windows.bat)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = p.parse_args(argv)
     store = ConfigStore(args.config)
+    init_log(store.path)
     if args.once:
         return print_once(store, args.league)
+    if args.detach:
+        return launch_detached(list(sys.argv[1:] if argv is None else argv))
     try:
         run_gui(store, open_picker=args.pick)
-    except ImportError:
-        print("tkinter isn't installed. On Windows/macOS use the python.org installer; "
-              "on Linux install your distro's python3-tk package.", file=sys.stderr)
+    except ImportError as e:
+        log(f"tkinter missing: {e}")
+        show_error(f"{APP_NAME} - Python is missing tkinter",
+                   "This Python doesn't include tkinter, which the ticker needs for its window.\n\n"
+                   "Windows/macOS: reinstall Python from python.org and keep \"tcl/tk and IDLE\" ticked.\n"
+                   "Linux: install your distro's python3-tk package.")
         return 1
     except Exception as e:
-        if e.__class__.__name__ == "TclError":
-            print(f"Couldn't open a window ({e}). Is a display available?", file=sys.stderr)
-            return 1
-        raise
+        report_crash("startup", e)
+        return 1
     return 0
 
 
